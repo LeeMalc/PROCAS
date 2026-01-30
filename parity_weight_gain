@@ -1,0 +1,449 @@
+
+---
+title: "PROCAS Analysis"
+author: "Lee Malcomson"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(root.dir = "C:/Users/mdehslmq/OneDrive - The University of Manchester/Desktop")
+# Load necessary packages
+library(survival)
+library(tidyverse)
+library(ggplot2)
+library(survminer)
+library(broom)
+library(table1) 
+library(scales)
+library(MASS)
+```
+
+Data set up and loading
+
+```{r}
+# 1. Load Data
+# ------------------------------------------------------------------------------
+# Define the file path
+file_path <- "MSc Final Dataset v1.2 R.csv"
+
+# Load data using readr
+# name_repair="universal" ensures R-compatible names 
+PROCAS_data_full <- read_csv(file_path, show_col_types = FALSE, name_repair = "universal")
+PROCAS_data_full <- as.data.frame(PROCAS_data_full)
+
+# 2. Variable Standardisation & Type Conversion
+# ------------------------------------------------------------------------------
+# Fix Column Names
+if("Weight_change_." %in% names(PROCAS_data_full)) {
+  names(PROCAS_data_full)[names(PROCAS_data_full) == "Weight_change_."] <- "Weight_change_rel"
+}
+
+ooph_col <- grep("oophorectomy", names(PROCAS_data_full), ignore.case = TRUE, value = TRUE)
+if(length(ooph_col) > 0) names(PROCAS_data_full)[names(PROCAS_data_full) == ooph_col[1]] <- "oophorectomy"
+
+# Force Numeric Conversions to prevent errors
+cols_to_force <- c("pregnancy_age", "BMIEnrolled", "BMI20", "Menopause_age", 
+                   "WeightEnrolledKG", "Weight_change_kg", "Weight_change_rel",
+                   "ConsentAge", "children_num", "menarche_age", "alcohol_units", 
+                   "exercise_hrs_wk", "Diagnosis_age", "dfs_months_idc_dcis", "idc_or_dcis")
+
+for(c in cols_to_force){
+  if(c %in% names(PROCAS_data_full)) {
+    PROCAS_data_full[[c]] <- suppressWarnings(as.numeric(as.character(PROCAS_data_full[[c]])))
+  }
+}
+
+# 3. Define Survival Variables
+# ------------------------------------------------------------------------------
+if("dfs_months_idc_dcis" %in% names(PROCAS_data_full)) {
+  PROCAS_data_full$TimeMonths <- PROCAS_data_full$dfs_months_idc_dcis
+}
+
+if("idc_or_dcis" %in% names(PROCAS_data_full)) {
+  PROCAS_data_full$Event <- PROCAS_data_full$idc_or_dcis
+}
+
+# Handle 0-time events
+PROCAS_data_full$TimeMonths[PROCAS_data_full$TimeMonths == 0] <- 0.1
+PROCAS_data_full$TimeMonths[PROCAS_data_full$TimeMonths < 0] <- NA
+
+print("Data loaded and standardised.")
+```
+
+2. Participant Selection (Flow Chart)
+
+```{r}
+# Initial Counts
+df_flow <- PROCAS_data_full
+n_start <- nrow(df_flow)
+n_withdrawn <- 4 
+n_total_recruited <- n_start + n_withdrawn
+
+cat("------------------------------------------------------------\n")
+cat("STEP 1: RECRUITMENT\n")
+cat("Total Recruited:             ", format(n_total_recruited, big.mark=","), "\n")
+cat("Starting in Data File:       ", format(n_start, big.mark=","), "\n")
+cat("------------------------------------------------------------\n")
+
+# Apply Exclusions step-by-step to track numbers
+# A. Previous Breast Cancer
+n_before <- nrow(df_flow)
+df_flow <- subset(df_flow, is.na(previous_bc) | previous_bc != 'Yes')
+cat("Excluded (Previous BC):      -", n_before - nrow(df_flow), "\n")
+
+# B. Missing Pregnancy Data
+n_before <- nrow(df_flow)
+df_flow <- subset(df_flow, children != 'DNK' & pregnancy_age != -99)
+cat("Excluded (Missing Preg):     -", n_before - nrow(df_flow), "\n")
+
+# C. BMI Outliers (<15 or >60)
+n_before <- nrow(df_flow)
+outlier_baseline <- !is.na(df_flow$BMIEnrolled) & (df_flow$BMIEnrolled < 15 | df_flow$BMIEnrolled > 60)
+outlier_bmi20    <- !is.na(df_flow$BMI20) & (df_flow$BMI20 < 15 | df_flow$BMI20 > 60)
+df_flow <- df_flow[!(outlier_baseline | outlier_bmi20), ]
+cat("Excluded (BMI Outliers):     -", n_before - nrow(df_flow), "\n")
+
+# D. Missing Anthropometrics
+n_before <- nrow(df_flow)
+df_flow <- subset(df_flow, !is.na(BMIEnrolled))
+cat("Excluded (Missing BMI):      -", format(n_before - nrow(df_flow), big.mark=","), "\n")
+
+n_before <- nrow(df_flow)
+df_flow <- subset(df_flow, !is.na(BMI20))
+cat("Excluded (Missing BMI20):    -", format(n_before - nrow(df_flow), big.mark=","), "\n")
+
+# E. Missing Covariates for Fully Adjusted Models
+# (HRT, Alcohol, Exercise, Menarche, Family History, IMD, Ethnicity)
+n_before <- nrow(df_flow)
+df_flow <- subset(df_flow, !is.na(HRT) & !is.na(alcohol_yn) & !is.na(exercise_hrs_wk) &
+                           !is.na(menarche_age) & !is.na(Fam_hist) & 
+                           !is.na(EIMD_2010_RANK) & !is.na(ethnicity))
+cat("Excluded (Missing Covars):   -", format(n_before - nrow(df_flow), big.mark=","), "\n")
+
+# Finalise Dataset
+PROCAS_data_cc <- df_flow
+cat("------------------------------------------------------------\n")
+cat("FINAL ANALYTICAL COHORT:     ", format(nrow(PROCAS_data_cc), big.mark=","), "\n")
+cat("------------------------------------------------------------\n")
+
+# Create Derived Variables for Analysis
+PROCAS_data_cc$Parity_Group <- dplyr::case_when(
+  PROCAS_data_cc$children_num == 0 ~ "Nulliparous",
+  PROCAS_data_cc$pregnancy_age > 0 & PROCAS_data_cc$pregnancy_age < 30 ~ "Early",
+  PROCAS_data_cc$pregnancy_age >= 30 ~ "Late",
+  TRUE ~ NA_character_
+)
+# Set Factor Levels
+PROCAS_data_cc$Parity_Group <- factor(PROCAS_data_cc$Parity_Group, levels = c("Early", "Late", "Nulliparous"))
+
+PROCAS_data_cc$AWG_Binary <- ifelse(PROCAS_data_cc$Weight_change_rel < 15, "Low", "High")
+PROCAS_data_cc$AWG_Binary <- factor(PROCAS_data_cc$AWG_Binary, levels = c("Low", "High"))
+```
+
+
+3. Demographics (Table 1)
+
+
+```{r}
+# Define Label Utility
+label(PROCAS_data_cc$ConsentAge) <- "Age at Recruitment"
+label(PROCAS_data_cc$BMIEnrolled) <- "BMI at Recruitment"
+label(PROCAS_data_cc$BMI20) <- "BMI at Age 20"
+label(PROCAS_data_cc$Menopause_age) <- "Age at Menopause"
+label(PROCAS_data_cc$exercise_hrs_wk) <- "Physical Activity (hrs/wk)"
+label(PROCAS_data_cc$alcohol_yn) <- "Alcohol Consumption"
+label(PROCAS_data_cc$Fam_hist) <- "Family History (1st Degree)"
+label(PROCAS_data_cc$ethnicity) <- "Ethnicity"
+
+# Generate Table
+table1(~ ConsentAge + BMIEnrolled + BMI20 + HeightEnrolledM + 
+         Menopausal_status + Menopause_age + HRT_type + 
+         alcohol_yn + exercise_hrs_wk + Fam_hist + ethnicity | Parity_Group, 
+       data = PROCAS_data_cc, 
+       render.continuous = c(.="Mean (SD)", .="Median [Q1, Q3]"))
+```
+
+
+```{r}
+# Follow-up Time Calculation
+time_data <- subset(PROCAS_data_cc, TimeMonths > 0 & !is.na(TimeMonths))
+
+get_followup <- function(df) {
+  t <- df$TimeMonths / 12
+  sprintf("%.1f [%.1f - %.1f] years", median(t), quantile(t, 0.25), quantile(t, 0.75))
+}
+
+cat("Follow-up Time (Median [IQR]):\n")
+cat("Total Cohort:        ", get_followup(time_data), "\n")
+cat("Early FP:            ", get_followup(subset(time_data, Parity_Group == "Early")), "\n")
+cat("Late FP:             ", get_followup(subset(time_data, Parity_Group == "Late")), "\n")
+cat("Nulliparous:         ", get_followup(subset(time_data, Parity_Group == "Nulliparous")), "\n")
+```
+
+4. Main Figures
+
+Figure 2: Weight Change by Age at First Pregnancy
+
+```{r}
+# Prepare Data
+fig2_data <- subset(PROCAS_data_cc, pregnancy_age >= 14 & pregnancy_age <= 49 & !is.na(Weight_change_rel))
+breaks_seq <- seq(13, 49, by = 3)
+labels_seq <- paste0(breaks_seq[-length(breaks_seq)] + 1, "-", breaks_seq[-1])
+
+fig2_data$preg_age_box <- cut(fig2_data$pregnancy_age, breaks = breaks_seq, labels = labels_seq, include.lowest = FALSE)
+fig2_data$Weight_Ratio <- (fig2_data$Weight_change_rel / 100) + 1
+
+# Plot
+p_fig2 <- ggplot(fig2_data, aes(x = preg_age_box, y = Weight_Ratio)) + 
+  geom_hline(yintercept = 1.0, color = "black", linetype = "dashed", size = 0.6) +
+  geom_boxplot(fill = "white", color = "black", width = 0.5, lwd = 0.4, outlier.shape = 1, outlier.alpha = 0.6) +
+  geom_smooth(method = "lm", se = FALSE, color = "black", size = 1.2, aes(group = 1)) +
+  labs(x = "Age at First Pregnancy (years)", y = "Relative Weight Change Ratio (Log Scale)") +
+  scale_y_continuous(trans = "log10", breaks = c(0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0), limits = c(0.5, 3.0)) +
+  theme_classic(base_size = 14) +  
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+print(p_fig2)
+# ggsave("Figure_2.png", plot = p_fig2, width = 8, height = 6, dpi = 300)
+```
+
+Figure 3: Kaplan-Meier Curves
+
+```{r}
+# Data Prep for KM
+km_data <- subset(PROCAS_data_cc, TimeMonths > 0 & !is.na(TimeMonths)) %>%
+  mutate(
+    Weight_Status = ifelse(Weight_change_rel < 15, "Low weight", "High weight"),
+    Parity_Label = case_when(
+        Parity_Group == "Early" ~ "Early FP",
+        Parity_Group == "Late" ~ "Late FP",
+        Parity_Group == "Nulliparous" ~ "Nulliparous"
+      ),
+    Strata_Group = paste(Weight_Status, "&", Parity_Label)
+  )
+
+# Function to generate KM Plot
+create_km <- function(data_sub, levels_order, title_text, palette_cols) {
+  data_sub$Strata_Group <- factor(data_sub$Strata_Group, levels = levels_order)
+  fit_km <- survfit(Surv(TimeMonths, Event) ~ Strata_Group, data = data_sub)
+  
+  ggsurvplot(
+    fit_km, data = data_sub, fun = "event", censor = FALSE, size = 1.2,
+    xlim = c(0, 96), break.time.by = 12, ylim = c(0, 0.10),
+    palette = palette_cols,
+    risk.table = TRUE, risk.table.height = 0.25, risk.table.y.text = FALSE,
+    fontsize = 4, tables.theme = theme_cleantable(),
+    title = title_text, xlab = "Time (months)", ylab = "Cumulative Incidence",
+    legend.title = "", legend = "top",
+    ggtheme = theme_classic(base_size = 14)
+  )
+}
+
+# Plot A: Early vs Late
+km_late <- create_km(subset(km_data, Parity_Group %in% c("Early", "Late")),
+                     c("Low weight & Early FP", "High weight & Early FP", "Low weight & Late FP", "High weight & Late FP"),
+                     "Cumulative Incidence: Early vs. Late FP",
+                     c("#E69F00", "#009E73", "#D55E00", "#0072B2"))
+print(km_late)
+
+# Plot B: Early vs Nulliparous
+km_null <- create_km(subset(km_data, Parity_Group %in% c("Early", "Nulliparous")),
+                     c("Low weight & Early FP", "High weight & Early FP", "Low weight & Nulliparous", "High weight & Nulliparous"),
+                     "Cumulative Incidence: Early vs. Nulliparous",
+                     c("#E69F00", "#009E73", "#D55E00", "#0072B2"))
+print(km_null)
+```
+
+5. Main Analysis (Cox Models)
+Table 2: Fully Adjusted Interaction Analysis
+
+```{r}
+cox_data <- subset(PROCAS_data_cc, TimeMonths > 0 & !is.na(TimeMonths))
+
+# Helper Function: Run Model & Calculate RERI/AP/SI
+get_interaction_results <- function(data_subset) {
+  
+  # Define Interaction Groupings
+  data_subset$Int_Group <- dplyr::case_when(
+    data_subset$Parity_Group == "Early" & data_subset$Weight_change_rel < 15  ~ "1_Ref",
+    data_subset$Parity_Group != "Early" & data_subset$Weight_change_rel < 15  ~ "2_Comp_Low",
+    data_subset$Parity_Group == "Early" & data_subset$Weight_change_rel >= 15 ~ "3_Early_High",
+    data_subset$Parity_Group != "Early" & data_subset$Weight_change_rel >= 15 ~ "4_Comp_High"
+  )
+  data_subset$Int_Group <- factor(data_subset$Int_Group)
+  
+  # Run Fully Adjusted Model
+  fit <- coxph(Surv(TimeMonths, Event) ~ Int_Group + ConsentAge + HRT * BMI20 + 
+                 Menopausal_status + Fam_hist + HeightEnrolledM + alcohol_yn + 
+                 menarche_age + exercise_hrs_wk + ethnicity + EIMD_2010_RANK,        
+               data = data_subset)
+  
+  # Coefficients & Covariance
+  beta <- coef(fit)
+  V <- vcov(fit)
+  idx_01 <- grep("Int_Group2", names(beta)); h01 <- exp(beta[idx_01])
+  idx_10 <- grep("Int_Group3", names(beta)); h10 <- exp(beta[idx_10])
+  idx_11 <- grep("Int_Group4", names(beta)); h11 <- exp(beta[idx_11])
+  
+  # Monte Carlo Simulation for CIs
+  set.seed(123)
+  sim_beta <- mvrnorm(10000, beta, V)
+  sim_h01 <- exp(sim_beta[, idx_01])
+  sim_h10 <- exp(sim_beta[, idx_10])
+  sim_h11 <- exp(sim_beta[, idx_11])
+  
+  # Interaction Metrics
+  sim_RERI  <- sim_h11 - sim_h10 - sim_h01 + 1
+  sim_AP    <- sim_RERI / sim_h11
+  sim_SI    <- (sim_h11 - 1) / ((sim_h10 - 1) + (sim_h01 - 1))
+  
+  # Formatting
+  fmt <- function(est, lo, hi) sprintf("%.2f [%.2f, %.2f]", est, lo, hi)
+  
+  return(list(
+    HR_Early_High = fmt(h10, exp(confint(fit)[idx_10,1]), exp(confint(fit)[idx_10,2])),
+    HR_Comp_Low   = fmt(h01, exp(confint(fit)[idx_01,1]), exp(confint(fit)[idx_01,2])),
+    HR_Comp_High  = fmt(h11, exp(confint(fit)[idx_11,1]), exp(confint(fit)[idx_11,2])),
+    RERI  = fmt(mean(sim_RERI), quantile(sim_RERI, 0.025), quantile(sim_RERI, 0.975)),
+    AP    = fmt(mean(sim_AP),   quantile(sim_AP, 0.025),   quantile(sim_AP, 0.975)),
+    SI    = fmt(mean(sim_SI),   quantile(sim_SI, 0.025),   quantile(sim_SI, 0.975))
+  ))
+}
+
+# Run for Late vs Early
+res_late <- get_interaction_results(subset(cox_data, Parity_Group %in% c("Early", "Late")))
+
+# Run for Nulliparous vs Early
+res_null <- get_interaction_results(subset(cox_data, Parity_Group %in% c("Early", "Nulliparous")))
+
+# Create Display Table
+table2 <- data.frame(
+  Metric = c("Low AWG (<15%)", "High AWG (>=15%)", "RERI", "AP", "SI"),
+  Early_FP = c("1.00 [Reference]", res_late$HR_Early_High, "-", "-", "-"),
+  Late_FP = c(res_late$HR_Comp_Low, res_late$HR_Comp_High, res_late$RERI, res_late$AP, res_late$SI),
+  Nulliparous = c(res_null$HR_Comp_Low, res_null$HR_Comp_High, res_null$RERI, res_null$AP, res_null$SI)
+)
+
+print(table2)
+```
+
+Table 3: Dose-Response (Counts & Fully Adjusted HRs)
+
+```{r}
+# Data Setup
+cox_data$Weight_Cat_Label <- dplyr::case_when(
+  cox_data$Weight_change_rel <= 5 ~ "1_Stable",
+  cox_data$Weight_change_rel > 5 & cox_data$Weight_change_rel < 15 ~ "2_Gain5_15",
+  cox_data$Weight_change_rel >= 15 & cox_data$Weight_change_rel < 30 ~ "3_Gain15_30",
+  cox_data$Weight_change_rel >= 30 ~ "4_Gain30_Plus"
+)
+
+# Interaction Variables for Model
+cox_data$Parity_Split <- dplyr::case_when(
+  cox_data$Parity_Group == "Early" ~ "Early",
+  cox_data$Parity_Group == "Late" ~ "Late",
+  cox_data$Parity_Group == "Nulliparous" ~ "Null"
+)
+cox_data$Risk_Group <- paste0(cox_data$Parity_Split, "_", cox_data$Weight_Cat_Label)
+cox_data$Risk_Group <- factor(cox_data$Risk_Group)
+cox_data$Risk_Group <- relevel(cox_data$Risk_Group, ref = "Early_1_Stable")
+
+# Run Fully Adjusted Model
+fit_dose <- coxph(Surv(TimeMonths, Event) ~ Risk_Group + ConsentAge + HRT * BMI20 + 
+                 Menopausal_status + Fam_hist + HeightEnrolledM + alcohol_yn + 
+                 menarche_age + exercise_hrs_wk + ethnicity + EIMD_2010_RANK, 
+                 data = cox_data)
+
+# Extract Logic
+get_hr <- function(term) {
+  full_term <- paste0("Risk_Group", term)
+  if(full_term %in% rownames(summary(fit_dose)$coefficients)) {
+     est <- summary(fit_dose)$coefficients[full_term, "exp(coef)"]
+     lo  <- summary(fit_dose)$conf.int[full_term, "lower .95"]
+     hi  <- summary(fit_dose)$conf.int[full_term, "upper .95"]
+     sprintf("%.2f [%.2f, %.2f]", est, lo, hi)
+  } else { "1.00 [Ref]" }
+}
+
+get_n <- function(p_group, w_label) {
+  sub <- subset(cox_data, Parity_Split == p_group & Weight_Cat_Label == w_label)
+  paste0(sum(sub$Event), "/", nrow(sub))
+}
+
+# Construct Table
+w_cats <- c("1_Stable", "2_Gain5_15", "3_Gain15_30", "4_Gain30_Plus")
+table3 <- data.frame(
+  Category = c("Stable/Loss", "5-15%", "15-30%", ">30%"),
+  Early_N = sapply(w_cats, function(x) get_n("Early", x)),
+  Early_HR = sapply(w_cats, function(x) get_hr(paste0("Early_", x))),
+  Late_N = sapply(w_cats, function(x) get_n("Late", x)),
+  Late_HR = sapply(w_cats, function(x) get_hr(paste0("Late_", x))),
+  Null_N = sapply(w_cats, function(x) get_n("Null", x)),
+  Null_HR = sapply(w_cats, function(x) get_hr(paste0("Null_", x)))
+)
+
+print(table3)
+```
+
+6. Sensitivity Analyses
+Sensitivity 1: ER+ Tumours Only
+
+```{r}
+# Define Event: 1 if Cancer AND ER+, 0 otherwise
+is_er_pos <- grepl("Pos|1", cox_data$idc_er, ignore.case = TRUE)
+is_er_pos[is.na(is_er_pos)] <- FALSE
+cox_data$Event_ER <- ifelse(cox_data$Event == 1 & is_er_pos, 1, 0)
+
+cox_data$AWG_Binary <- ifelse(cox_data$Weight_change_rel < 15, "Low", "High")
+cox_data$Risk_Group_ER <- paste0(cox_data$Parity_Split, "_", cox_data$AWG_Binary)
+cox_data$Risk_Group_ER <- relevel(factor(cox_data$Risk_Group_ER), ref = "Early_Low")
+
+fit_er <- coxph(Surv(TimeMonths, Event_ER) ~ Risk_Group_ER + ConsentAge + HRT * BMI20 + 
+                 Menopausal_status + Fam_hist + HeightEnrolledM + alcohol_yn + 
+                 menarche_age + exercise_hrs_wk + ethnicity + EIMD_2010_RANK, 
+                 data = cox_data)
+
+cat("ER+ Analysis - Hazard Ratios for High Weight Gain:\n")
+print(summary(fit_er)$coefficients[grep("High", rownames(summary(fit_er)$coefficients)), c(1,2,5)])
+```
+
+Sensitivity 2: Post-Menopausal Cancers Only
+
+```{r}
+# Define Post-Menopausal (Recruited Post-Meno OR Age at Diagnosis >= 55)
+is_post_recruitment <- grepl("Post|Peri", cox_data$Menopausal_status, ignore.case = TRUE)
+is_older_diagnosis  <- (cox_data$Diagnosis_age >= 55)
+cox_data$Is_PostMeno <- (is_post_recruitment | is_older_diagnosis)
+cox_data$Is_PostMeno[is.na(cox_data$Is_PostMeno)] <- FALSE 
+
+# Define Event
+cox_data$Event_Post <- ifelse(cox_data$Event == 1 & cox_data$Is_PostMeno == TRUE, 1, 0)
+
+fit_post <- coxph(Surv(TimeMonths, Event_Post) ~ Risk_Group_ER + ConsentAge + HRT * BMI20 + 
+                 Menopausal_status + Fam_hist + HeightEnrolledM + alcohol_yn + 
+                 menarche_age + exercise_hrs_wk + ethnicity + EIMD_2010_RANK, 
+                 data = cox_data)
+
+cat("Post-Menopausal Analysis - Hazard Ratios for High Weight Gain:\n")
+print(summary(fit_post)$coefficients[grep("High", rownames(summary(fit_post)$coefficients)), c(1,2,5)])
+```
+
+Sensitivity 3: Continuous Weight Change
+
+```{r}
+# Filter Parous Women Only for this check
+parous_data <- subset(cox_data, Parity_Group %in% c("Early", "Late"))
+parous_data$awg_per_10 <- parous_data$Weight_change_rel / 10
+parous_data$pregnancy_age <- as.numeric(as.character(parous_data$pregnancy_age))
+
+# Interaction Model: Does Preg Age modify the effect of continuous weight gain?
+fit_cont_int <- coxph(Surv(TimeMonths, Event) ~ awg_per_10 * pregnancy_age + 
+                      ConsentAge + HRT * BMI20 + Menopausal_status + Fam_hist + 
+                      alcohol_yn + exercise_hrs_wk + ethnicity + EIMD_2010_RANK, 
+                      data = parous_data)
+
+cat("Interaction between Continuous Weight Gain and Pregnancy Age:\n")
+print(tidy(fit_cont_int) %>% filter(grepl(":", term)))
+```
+
